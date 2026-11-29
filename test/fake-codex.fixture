@@ -16,6 +16,8 @@ if (args[0] === 'app-server') {
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const authMode = process.env.FAKE_CODEX_AUTH_MODE || 'chatgpt';
   const rpcErrorMethod = process.env.FAKE_CODEX_RPC_ERROR;
+  let threadOptions;
+  let history = [];
   const catalog = [
     {
       id: 'gpt-6.2-sol',
@@ -54,6 +56,7 @@ if (args[0] === 'app-server') {
       return;
     }
     if (msg.id === undefined) return;
+    const reply = (result) => emit({ jsonrpc: '2.0', id: msg.id, result });
     if (msg.method === rpcErrorMethod) {
       process.stdout.write(`${JSON.stringify({
         jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'simulated RPC error' },
@@ -75,6 +78,10 @@ if (args[0] === 'app-server') {
         })}\n`);
         break;
       case 'model/list':
+        if (process.env.FAKE_CODEX_PAGINATE) {
+          reply(msg.params.cursor ? { data: catalog.slice(1), nextCursor: null } : { data: catalog.slice(0, 1), nextCursor: 'page2' });
+          break;
+        }
         process.stdout.write(`${JSON.stringify({
           jsonrpc: '2.0',
           id: msg.id,
@@ -93,6 +100,42 @@ if (args[0] === 'app-server') {
           },
         })}\n`);
         break;
+      case 'config/read':
+        reply({ config: { mcp_servers: { inherited: { enabled: true } } } });
+        break;
+      case 'thread/start':
+        threadOptions = msg.params;
+        reply({ model: process.env.FAKE_CODEX_WRONG_MODEL ?? threadOptions.model, thread: { id: 'test-thread' } });
+        break;
+      case 'thread/inject_items':
+        history = msg.params.items;
+        reply({});
+        break;
+      case 'turn/start': {
+        const threadId = msg.params.threadId;
+        const input = msg.params.input[0].text;
+        const event = (method, params) => emit({ jsonrpc: '2.0', method, params: { threadId, ...params } });
+        reply({ turn: { id: 'test-turn' } });
+        if (input === 'hold open') {
+          writeFile(marker('waiting.pid'), String(process.pid)).catch(() => {});
+          break;
+        }
+        if (input === 'call host') {
+          const spec = threadOptions.dynamicTools[0];
+          emit({ jsonrpc: '2.0', id: 5, method: 'item/tool/call', params: { threadId, callId: 'call-1', namespace: spec.name, tool: spec.tools[0].name, arguments: { path: 'sample' } } });
+          break;
+        }
+        const observed = history.find((item) => item.type === 'function_call_output')?.output;
+        const text = observed ?? JSON.stringify({ model: threadOptions.model, ephemeral: threadOptions.ephemeral,
+          environments: threadOptions.environments, disabled: threadOptions.config.mcp_servers.inherited.enabled === false,
+          hasKey: Boolean(process.env.OPENAI_API_KEY || process.env.CODEX_API_KEY || process.env.AGY_LLM_GATEWAY_API_KEY) });
+        event('item/started', { item: { type: 'agentMessage', phase: 'final_answer', id: 'item' } });
+        event('item/agentMessage/delta', { itemId: 'item', delta: text });
+        event('item/completed', { item: { type: 'agentMessage', text, id: 'item' } });
+        event('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 7, outputTokens: 2, totalTokens: 9 } } });
+        event('turn/completed', { turn: { status: 'completed' } });
+        break;
+      }
       default:
         process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } })}\n`);
     }

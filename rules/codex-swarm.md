@@ -5,12 +5,14 @@ description: Activate when orchestrating an Antigravity /swarm that uses local O
 
 # Orchestrating ChatGPT Codex Models in Antigravity Swarm
 
-Native `swarm{action:"models"}` lists only Antigravity cloud models. Do **not** pass local Codex/GPT model names to `swarm{action:"add", model:...}`, and do not tell the user Codex models are unavailable. Instead, manage ChatGPT-authenticated Codex CLI workers through `mcp_codex-delegate_worker_codex_swarm` paired with lightweight Antigravity Swarm carrier workers.
+Start with native `swarm{action:"models"}` when assigning a model. If the requested Codex ID is listed, pass that exact ID to native `swarm{action:"add", name, model, brief}`. The host runs the worker, tools and board. After adding workers, end the coordinator's opening turn so a board mention can wake it. Verify the worker's model in the roster and read its result on the board.
+
+In a Google-account session, local Codex IDs may be absent from the picker. Use the following MCP delegation workflow for those IDs. Report completion only after the Codex tool returns a session ID and the roster records a completed turn. A bound member or a Gemini worker's self-report alone does not establish a Codex run.
 
 ## Coordinator Workflow
 
 1. **Discover available ChatGPT Codex models**:
-   - Call `mcp_codex-delegate_worker_codex_swarm` with `{ "action": "models" }` to inspect ChatGPT-authenticated Codex models, supported reasoning efforts (`low`..`ultra`), and rate limits.
+   - Call `mcp_codex-delegate_worker_codex_models` with `{}` to inspect ChatGPT-authenticated Codex models, supported reasoning efforts (`low`..`ultra`), and rate limits.
    - Use your own Conversation ID (from `<user_information>`) as `swarm_id`.
 
 2. **Bind & spawn Builder / Author Codex workers (`workspace-write`)**:

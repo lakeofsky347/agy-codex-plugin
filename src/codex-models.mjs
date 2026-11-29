@@ -1,23 +1,9 @@
-import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
-
-const rpcTimeoutMs = 6000;
+import { loginMessage, readAccount, withAppServer } from './codex-app-server.mjs';
 
 class AccountReadError extends Error {}
-
-function rpcFailure(error) {
-  return { error: { message: error.message } };
-}
-
-function stripApiKeys(baseEnv = process.env) {
-  const env = { ...baseEnv };
-  delete env.OPENAI_API_KEY;
-  delete env.CODEX_API_KEY;
-  return env;
-}
 
 function normalizeModel(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -39,158 +25,45 @@ function normalizeModel(raw) {
   };
 }
 
-async function queryViaAppServer(executable, includeHidden) {
-  const child = spawn(
-    executable,
-    [
-      'app-server',
-      '--stdio',
-      '--disable', 'apps',
-      '--disable', 'plugins',
-      '--disable', 'hooks',
-      '-c', 'mcp_servers={}',
-    ],
-    {
-      env: stripApiKeys(),
-      stdio: ['pipe', 'pipe', 'pipe'],
-    },
-  );
+async function readPages(rpc, includeHidden) {
+  const models = new Map();
+  const seen = new Set();
+  let cursor;
+  do {
+    const page = await rpc('model/list', { modelProvider: 'openai', includeHidden, ...(cursor ? { cursor } : {}) });
+    const rows = page?.data ?? page?.models;
+    if (!Array.isArray(rows)) throw new Error('Codex app-server model/list returned an invalid model response.');
+    for (const row of rows) {
+      const entry = normalizeModel(row);
+      if (entry && (includeHidden || !row.hidden)) models.set(entry.model, entry);
+    }
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw new Error('Codex app-server model/list repeated a pagination cursor.');
+    seen.add(cursor);
+  } while (cursor);
+  return [...models.values()];
+}
 
-  let stderrTail = '';
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', (chunk) => {
-    stderrTail = (stderrTail + chunk).slice(-1000);
-  });
-
-  const pending = new Map();
-  let nextId = 0;
-  let closed = false;
-
-  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  rl.on('line', (line) => {
-    let msg;
+async function queryViaAppServer(executable, includeHidden, options) {
+  return withAppServer(executable, options, async (rpc) => {
+    let account;
     try {
-      msg = JSON.parse(line);
-    } catch {
-      return;
+      account = await readAccount(rpc);
+    } catch (error) {
+      throw new AccountReadError(error.message);
     }
-    if (!msg || typeof msg !== 'object' || msg.id === undefined) return;
-    const entry = pending.get(msg.id);
-    if (!entry) return;
-    pending.delete(msg.id);
-    clearTimeout(entry.timer);
-    entry.resolve(msg);
-  });
-
-  function rejectAll(error) {
-    for (const entry of pending.values()) {
-      clearTimeout(entry.timer);
-      entry.reject(error);
+    if (account?.type !== 'chatgpt') {
+      return { authenticated: false, auth_type: account?.type ?? null, auth_error: loginMessage, models: [] };
     }
-    pending.clear();
-  }
-
-  child.once('error', (error) => {
-    closed = true;
-    rejectAll(new Error(`Failed to start Codex app-server (${error.code ?? error.message}).`));
-  });
-
-  child.once('close', (code) => {
-    closed = true;
-    if (pending.size > 0) {
-      const suffix = stderrTail.trim() ? `: ${stderrTail.trim()}` : '';
-      rejectAll(new Error(`Codex app-server exited (${code ?? 'unknown'})${suffix}`));
-    }
-  });
-
-  child.stdin.on('error', (error) => {
-    closed = true;
-    rejectAll(new Error(`Could not send a request to Codex app-server (${error.code ?? error.message}).`));
-  });
-
-  function rpc(method, params) {
-    if (closed) {
-      return Promise.reject(new Error('Codex app-server is not running.'));
-    }
-    const id = ++nextId;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`Timed out waiting for Codex app-server ${method}.`));
-      }, rpcTimeoutMs);
-      timer.unref();
-      pending.set(id, { resolve, reject, timer });
-      try {
-        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-      } catch (error) {
-        pending.delete(id);
-        clearTimeout(timer);
-        reject(error);
-      }
-    });
-  }
-
-  try {
-    const initResp = await rpc('initialize', {
-      clientInfo: { name: 'codex-delegate', version: '0.3.3' },
-      capabilities: {},
-    });
-    if (initResp?.error) {
-      throw new Error(initResp.error.message ?? 'Codex app-server initialize failed.');
-    }
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} })}\n`);
-
-    const [accountResp, modelResp, limitsResp] = await Promise.all([
-      rpc('account/read', { refreshToken: false }).catch(rpcFailure),
-      rpc('model/list', { includeHidden: Boolean(includeHidden) }).catch(rpcFailure),
-      rpc('account/rateLimits/read', {}).catch(rpcFailure),
+    const [models, limits] = await Promise.all([
+      readPages(rpc, includeHidden),
+      options.rateLimits ? rpc('account/rateLimits/read', {}).then((value) => ({ value }), (error) => ({ error })) : {},
     ]);
-
-    if (accountResp.error) {
-      throw new AccountReadError(`Codex app-server account/read failed: ${accountResp.error.message ?? 'unknown error'}`);
-    }
-    const acct = accountResp?.result?.account;
-    if (acct !== null && typeof acct?.type !== 'string') {
-      throw new AccountReadError('Codex app-server account/read returned an invalid account response.');
-    }
-    if (!acct || acct.type !== 'chatgpt') {
-      return {
-        authenticated: false,
-        auth_type: acct?.type ?? null,
-        auth_error: 'Local Codex CLI is not logged in with ChatGPT. Run "codex login" first.',
-        models: [],
-      };
-    }
-
-    if (modelResp.error) {
-      throw new Error(`Codex app-server model/list failed: ${modelResp.error.message ?? 'unknown error'}`);
-    }
-    const rawModels = modelResp?.result?.data ?? modelResp?.result?.models;
-    if (!Array.isArray(rawModels)) {
-      throw new Error('Codex app-server model/list returned an invalid model response.');
-    }
-    const models = rawModels.map(normalizeModel).filter(Boolean);
-
-    const out = {
-      authenticated: true,
-      auth_type: 'chatgpt',
-      plan_type: acct.planType ?? null,
-      source: 'app-server',
-      models,
-      rate_limits: limitsResp?.result ?? null,
+    return {
+      authenticated: true, auth_type: 'chatgpt', plan_type: account.planType ?? null, source: 'app-server', models,
+      rate_limits: limits.value ?? null, ...(limits.error ? { rate_limits_note: limits.error.message } : {}),
     };
-    if (limitsResp?.error?.message) {
-      out.rate_limits_note = limitsResp.error.message;
-    }
-    return out;
-  } finally {
-    rl.close();
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // Ignore already exited child.
-    }
-  }
+  });
 }
 
 async function readModelsCacheFallback(includeHidden, appServerError) {
@@ -212,11 +85,11 @@ async function readModelsCacheFallback(includeHidden, appServerError) {
   };
 }
 
-export async function listCodexModels(executable, { includeHidden = false } = {}) {
+export async function listCodexModels(executable, { includeHidden = false, allowCache = true, rateLimits = true, cwd, signal } = {}) {
   try {
-    return await queryViaAppServer(executable, includeHidden);
+    return await queryViaAppServer(executable, includeHidden, { rateLimits, cwd, signal });
   } catch (error) {
-    if (error instanceof AccountReadError) throw error;
+    if (!allowCache || signal?.aborted || error instanceof AccountReadError) throw error;
     try {
       return await readModelsCacheFallback(includeHidden, error.message);
     } catch {

@@ -33,9 +33,9 @@ async function createTestEnv(t) {
   return { root, workspace, pluginData, bin, fakeCodex };
 }
 
-async function connect(t, envPaths, extraEnv = {}) {
+async function connect(t, envPaths, extraEnv = {}, entry = bridgePath) {
   const paths = envPaths ?? await createTestEnv(t);
-  const server = spawn(process.execPath, [bridgePath], {
+  const server = spawn(process.execPath, [entry], {
     env: {
       ...process.env,
       CODEX_DELEGATE_BIN: paths.fakeCodex,
@@ -137,7 +137,7 @@ test('background tool declarations leave toolSummary to Antigravity', async (t) 
   const client = await connect(t);
   const listed = await client.call('tools/list', {});
   const tools = new Map(listed.result?.tools?.map((entry) => [entry.name, entry.inputSchema]) ?? []);
-  assert.deepEqual([...tools.keys()].sort(), ['codex_consult', 'codex_review', 'codex_swarm', 'codex_swarm_turn']);
+  assert.deepEqual([...tools.keys()].sort(), ['codex_consult', 'codex_models', 'codex_review', 'codex_swarm', 'codex_swarm_turn']);
 
   for (const name of ['codex_consult', 'codex_review', 'codex_swarm_turn']) {
     const schema = tools.get(name);
@@ -151,7 +151,8 @@ test('background tool declarations leave toolSummary to Antigravity', async (t) 
 
 test('codex_swarm models queries ChatGPT Codex models, rate limits, and rejects non-ChatGPT auth', async (t) => {
   const client = await connect(t);
-  const defaultCatalog = await client.tool('codex_swarm', { action: 'models' });
+  const defaultCatalog = await client.tool('codex_models', {});
+  assert.equal(defaultCatalog.executable, client.fakeCodex);
   assert.equal(defaultCatalog.authenticated, true);
   assert.equal(defaultCatalog.auth_type, 'chatgpt');
   assert.equal(defaultCatalog.plan_type, 'prolite');
@@ -165,6 +166,18 @@ test('codex_swarm models queries ChatGPT Codex models, rate limits, and rejects 
   const unauthClient = await connect(t, undefined, { FAKE_CODEX_AUTH_MODE: 'none' });
   const authErr = await unauthClient.toolError('codex_swarm', { action: 'models' });
   assert.match(authErr, /not logged in with ChatGPT/i);
+});
+
+test('model discovery locates the launchers beside a relocated plugin bundle', async (t) => {
+  const paths = await createTestEnv(t);
+  const install = join(paths.root, 'Installed Plugins', 'codex-delegate');
+  await mkdir(join(install, 'dist'), { recursive: true });
+  const entry = join(install, 'dist', 'mcp-server.mjs');
+  await copyFile(bridgePath, entry);
+  const client = await connect(t, paths, {}, entry);
+  const { launchers } = await client.tool('codex_models', {});
+  assert.deepEqual(launchers.cli, { command: process.execPath, args: [join(install, 'dist', 'agy-codex.mjs')] });
+  assert.equal(launchers.desktop, process.platform === 'darwin' ? join(install, 'Antigravity-Codex.command') : undefined);
 });
 
 test('model refresh falls back to cache while account read failures stay explicit', async (t) => {

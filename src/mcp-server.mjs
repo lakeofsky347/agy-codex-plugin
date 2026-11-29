@@ -1,8 +1,10 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod/v4';
+import metadata from '../package.json' with { type: 'json' };
 import { appendFile, mkdir, realpath, rename, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { findCodex, runCodex } from './codex.mjs';
 import { listCodexModels } from './codex-models.mjs';
 import {
@@ -121,11 +123,12 @@ async function executeCodex(toolName, options, slot) {
 
 function createServer() {
   const server = new McpServer(
-    { name: 'codex-delegate', version: '0.3.3' },
+    { name: 'codex-delegate', version: metadata.version },
     {
       instructions:
         'Bridge Antigravity with the ChatGPT-authenticated local Codex CLI. ' +
-        'For /swarm teams using Codex builders or verifiers, use codex_swarm (foreground control: models/status/bind/configure/release) ' +
+        'In a gateway session use native swarm.add with a model from the Antigravity picker. ' +
+        'For Google-account sessions, discover the local CLI with codex_models and use codex_swarm (models/status/bind/configure/release) ' +
         'and codex_swarm_turn (background execution bound to a member session). ' +
         'For standalone read-only second opinions or Git reviews, use codex_consult and codex_review.',
     },
@@ -143,6 +146,27 @@ function createServer() {
     .describe('Swarm worker name (lowercase a-z, 0-9, -, _).');
   const sandboxSchema = z.enum(['workspace-write', 'read-only'])
     .describe('Codex sandbox mode: "workspace-write" for builders/authors in isolated worktrees, "read-only" for verifiers.');
+
+  async function modelDirectory(all) {
+    const executable = await findCodex();
+    const catalog = await listCodexModels(executable, { includeHidden: Boolean(all) });
+    if (catalog.authenticated === false) return toolError(catalog.auth_error);
+    const cli = fileURLToPath(new URL('../dist/agy-codex.mjs', import.meta.url));
+    const launchers = { cli: { command: process.execPath, args: [cli] } };
+    if (process.platform === 'darwin') {
+      launchers.desktop = fileURLToPath(new URL('../Antigravity-Codex.command', import.meta.url));
+    }
+    return result({ ...catalog, executable, launchers });
+  }
+
+  server.registerTool('codex_models', {
+    title: 'List locally authenticated Codex models',
+    description: 'Report the local Codex CLI, ChatGPT login status, model IDs, catalog source and this installation’s gateway launchers.',
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+    inputSchema: z.object({ all: z.boolean().optional().describe('Include hidden models.') }),
+  }, async ({ all }) => {
+    try { return await modelDirectory(all); } catch (error) { return toolError(error.message); }
+  });
 
   server.registerTool('codex_swarm', {
     title: 'Manage Codex Swarm Roster & Models',
@@ -176,12 +200,7 @@ function createServer() {
   }, async ({ action, swarm_id, all, member, sandbox, model, reasoning_effort, workspace, fork_from }) => {
     try {
       if (action === 'models') {
-        const executable = await findCodex();
-        const catalog = await listCodexModels(executable, { includeHidden: Boolean(all) });
-        if (catalog.authenticated === false) {
-          return toolError(catalog.auth_error ?? 'Local Codex CLI is not authenticated with ChatGPT.');
-        }
-        return result(catalog);
+        return await modelDirectory(all);
       }
 
       const id = normalizeSwarmId(swarm_id);

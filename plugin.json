@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "codex-delegate",
   "displayName": "Codex Delegate",
-  "version": "0.3.3",
-  "description": "Delegate code reviews and Swarm worktree tasks from Google Antigravity to local OpenAI Codex, with independent sessions and background results.",
+  "version": "0.4.0",
+  "description": "Use models from your logged-in Codex CLI in an Antigravity gateway session, or delegate work from a Google-account session over MCP.",
   "author": {
     "name": "lakeofsky347",
     "url": "https://github.com/lakeofsky347"
@@ -11,9 +11,9 @@
   "repository": "https://github.com/lakeofsky347/agy-codex-plugin",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
+    "/codex-models 列出本机已登录 Codex 的模型，显示如何在 Antigravity 模型菜单和 Swarm 中使用它们。",
     "/swarm Use local ChatGPT Codex models as isolated workspace-write builders and a read-only verifier to implement and verify our next task.",
-    "/codex-delegate Review uncommitted Git changes with local Codex and verify the top findings against the codebase.",
-    "Use codex-auditor to get an independent second opinion on concurrency and error-handling risks in src/."
+    "/codex-delegate Review uncommitted Git changes with local Codex and verify the top findings against the codebase."
   ],
   "keywords": [
     "antigravity",

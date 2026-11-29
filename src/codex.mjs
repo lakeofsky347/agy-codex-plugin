@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, chmod, lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const posix = process.platform !== 'win32';
@@ -12,12 +12,21 @@ const maxStderrLength = 2000;
 const maxSampleCommands = 10;
 const maxModifiedFiles = 50;
 
+export function codexEnvironment(executable) {
+  const env = { ...process.env };
+  for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'AGY_LLM_GATEWAY_API_KEY', 'AGY_LLM_GATEWAY_HEADERS']) delete env[key];
+  // npm's codex executable can be an env-node script, including when started by a GUI.
+  env.PATH = [...new Set([dirname(process.execPath), dirname(executable), ...(env.PATH ?? '').split(delimiter).filter(isAbsolute)])].join(delimiter);
+  return env;
+}
+
 export async function findCodex() {
   const override = process.env.CODEX_DELEGATE_BIN;
   if (override) {
     if (!isAbsolute(override)) throw new Error('CODEX_DELEGATE_BIN must be an absolute executable path.');
     try {
       await access(override, constants.X_OK);
+      if (!(await stat(override)).isFile()) throw new Error();
       return override;
     } catch {
       throw new Error('The Codex executable specified by CODEX_DELEGATE_BIN is unavailable.');
@@ -27,8 +36,10 @@ export async function findCodex() {
   const home = homedir();
   const directories = [
     ...(process.env.PATH ?? '').split(delimiter).filter(isAbsolute),
+    dirname(process.execPath),
     join(home, '.local', 'bin'),
     join(home, '.volta', 'bin'),
+    join(home, '.asdf', 'shims'),
     join(home, '.local', 'share', 'mise', 'shims'),
     join(home, '.npm-global', 'bin'),
     '/opt/homebrew/bin',
@@ -37,11 +48,24 @@ export async function findCodex() {
     '/usr/bin',
   ];
   const filename = posix ? 'codex' : 'codex.exe';
-  for (const directory of new Set(directories)) {
-    const executable = join(directory, filename);
+  const candidates = directories.map((directory) => join(directory, filename));
+  if (posix) {
+    const nvmVersions = join(process.env.NVM_DIR || join(home, '.nvm'), 'versions', 'node');
+    const installed = await readdir(nvmVersions).catch(() => []);
+    for (const version of installed.filter((name) => /^v\d+\.\d+\.\d+$/.test(name)).sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))) {
+      candidates.push(join(nvmVersions, version, 'bin', filename));
+    }
+  }
+  if (process.platform === 'darwin') {
+    for (const apps of ['/Applications', join(home, 'Applications')]) {
+      candidates.push(join(apps, 'ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'),
+        join(apps, 'Codex.app/Contents/Resources/codex'));
+    }
+  }
+  for (const executable of new Set(candidates)) {
     try {
       await access(executable, constants.X_OK);
-      return executable;
+      if ((await stat(executable)).isFile()) return executable;
     } catch {
       // Search the next directory.
     }
@@ -177,14 +201,10 @@ export async function runCodex(executable, options) {
     };
   }
 
-  const env = { ...process.env };
-  delete env.OPENAI_API_KEY;
-  delete env.CODEX_API_KEY;
-
   const child = spawn(executable, commandSpec.args, {
     cwd: options.workspace,
     detached: posix,
-    env,
+    env: codexEnvironment(executable),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 

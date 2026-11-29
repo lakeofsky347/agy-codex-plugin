@@ -10,15 +10,19 @@ compatibility: Requires Node.js 22+ and a ChatGPT-authenticated local Codex CLI 
 
 # Delegate to Codex
 
-Bridge Antigravity with the ChatGPT-authenticated local OpenAI Codex CLI (API key env vars stripped, `--no-daemon`, external MCP/plugins/hooks/web-search disabled).
+Bridge Antigravity with the ChatGPT-authenticated local OpenAI Codex CLI.
 
 ## Choose the Right Mode
 
+If the requested model is listed by native `swarm{action:"models"}`, assign it with native `swarm{action:"add", name, model, brief}`. Let the coordinator end its opening turn and read the worker's board report after it wakes. The gateway launcher exposes the signed-in CLI models in this catalog.
+
 1. **Swarm Hybrid Team (`/swarm` with ChatGPT Codex builders & verifiers)**:
-   - Call `codex_swarm{ action: "models" }` to list ChatGPT Codex models, supported reasoning efforts (`low`..`ultra`), and rate limits.
+   - Call `mcp_codex-delegate_worker_codex_models{}` to list ChatGPT Codex models, supported reasoning efforts (`low`..`ultra`), and rate limits.
    - Bind builders with `codex_swarm{ action: "bind", swarm_id, member, sandbox: "workspace-write", model, reasoning_effort }` and add them via `swarm{ action: "add", name: member, workspace: "share", ... }`.
    - Bind verifiers with `sandbox: "read-only"` and `workspace: "inherit"`.
    - Instruct each carrier worker to load `codex-swarm-worker` and call the eager `mcp_codex-delegate_worker_codex_swarm_turn` tool directly with the assignment in `prompt`. Retry a generic `call_mcp_tool` `not enabled` error using the direct tool. Use `codex_swarm` (`status`, `configure`, `release`) and `bind` (`fork_from`) to inspect, hot-swap models/efforts without losing `session_id`, fork sessions, or retire members.
+
+   - Confirm that a Codex turn completed and returned a session ID before attributing the work to Codex. If the carrier cannot invoke the tool, report its error. The coordinator can call `codex_swarm_turn` itself when it knows the member's assigned workspace.
 
 2. **Subagent delegation (`codex-auditor`) — preferred for single-session or parallel read-only audits**:
    - Call `invoke_subagent` with `TypeName: "codex-auditor"`.

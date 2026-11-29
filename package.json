@@ -1,13 +1,14 @@
 {
   "name": "codex-delegate",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "build": "esbuild src/mcp-server.mjs --bundle --platform=node --target=node22 --format=esm --outfile=dist/mcp-server.mjs",
+    "build": "esbuild src/mcp-server.mjs src/agy-codex.mjs --bundle --platform=node --target=node22 --format=esm --outdir=dist --out-extension:.js=.mjs",
+    "package": "node scripts/package.mjs",
     "test": "npm run build && node --test"
   },
   "dependencies": {

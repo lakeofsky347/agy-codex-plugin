@@ -22235,16 +22235,40 @@ function toError(value) {
   return value instanceof Error ? value : new Error(String(value));
 }
 
+// package.json
+var package_default = {
+  name: "codex-delegate",
+  version: "0.4.0",
+  private: true,
+  type: "module",
+  engines: {
+    node: ">=22"
+  },
+  scripts: {
+    build: "esbuild src/mcp-server.mjs src/agy-codex.mjs --bundle --platform=node --target=node22 --format=esm --outdir=dist --out-extension:.js=.mjs",
+    package: "node scripts/package.mjs",
+    test: "npm run build && node --test"
+  },
+  dependencies: {
+    "@modelcontextprotocol/server": "2.4.0",
+    zod: "4.6.7"
+  },
+  devDependencies: {
+    esbuild: "0.28.2"
+  }
+};
+
 // src/mcp-server.mjs
-import { appendFile, mkdir as mkdir2, realpath as realpath2, rename as rename2, stat } from "node:fs/promises";
+import { appendFile, mkdir as mkdir2, realpath as realpath2, rename as rename2, stat as stat2 } from "node:fs/promises";
 import { isAbsolute as isAbsolute3, join as join4 } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // src/codex.mjs
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { access, chmod, lstat, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 var posix = process.platform !== "win32";
 var timeoutMs = 10 * 60 * 1e3;
@@ -22252,12 +22276,19 @@ var maxAnswerLength = 32e3;
 var maxStderrLength = 2e3;
 var maxSampleCommands = 10;
 var maxModifiedFiles = 50;
+function codexEnvironment(executable) {
+  const env = { ...process.env };
+  for (const key of ["OPENAI_API_KEY", "CODEX_API_KEY", "AGY_LLM_GATEWAY_API_KEY", "AGY_LLM_GATEWAY_HEADERS"]) delete env[key];
+  env.PATH = [.../* @__PURE__ */ new Set([dirname(process.execPath), dirname(executable), ...(env.PATH ?? "").split(delimiter).filter(isAbsolute)])].join(delimiter);
+  return env;
+}
 async function findCodex() {
   const override = process.env.CODEX_DELEGATE_BIN;
   if (override) {
     if (!isAbsolute(override)) throw new Error("CODEX_DELEGATE_BIN must be an absolute executable path.");
     try {
       await access(override, constants.X_OK);
+      if (!(await stat(override)).isFile()) throw new Error();
       return override;
     } catch {
       throw new Error("The Codex executable specified by CODEX_DELEGATE_BIN is unavailable.");
@@ -22266,8 +22297,10 @@ async function findCodex() {
   const home = homedir();
   const directories = [
     ...(process.env.PATH ?? "").split(delimiter).filter(isAbsolute),
+    dirname(process.execPath),
     join(home, ".local", "bin"),
     join(home, ".volta", "bin"),
+    join(home, ".asdf", "shims"),
     join(home, ".local", "share", "mise", "shims"),
     join(home, ".npm-global", "bin"),
     "/opt/homebrew/bin",
@@ -22276,11 +22309,26 @@ async function findCodex() {
     "/usr/bin"
   ];
   const filename = posix ? "codex" : "codex.exe";
-  for (const directory of new Set(directories)) {
-    const executable = join(directory, filename);
+  const candidates = directories.map((directory) => join(directory, filename));
+  if (posix) {
+    const nvmVersions = join(process.env.NVM_DIR || join(home, ".nvm"), "versions", "node");
+    const installed = await readdir(nvmVersions).catch(() => []);
+    for (const version2 of installed.filter((name) => /^v\d+\.\d+\.\d+$/.test(name)).sort((a, b) => b.localeCompare(a, "en", { numeric: true }))) {
+      candidates.push(join(nvmVersions, version2, "bin", filename));
+    }
+  }
+  if (process.platform === "darwin") {
+    for (const apps of ["/Applications", join(home, "Applications")]) {
+      candidates.push(
+        join(apps, "ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+        join(apps, "Codex.app/Contents/Resources/codex")
+      );
+    }
+  }
+  for (const executable of new Set(candidates)) {
     try {
       await access(executable, constants.X_OK);
-      return executable;
+      if ((await stat(executable)).isFile()) return executable;
     } catch {
     }
   }
@@ -22410,13 +22458,10 @@ async function runCodex(executable, options) {
       }
     };
   }
-  const env = { ...process.env };
-  delete env.OPENAI_API_KEY;
-  delete env.CODEX_API_KEY;
   const child = spawn(executable, commandSpec.args, {
     cwd: options.workspace,
     detached: posix,
-    env,
+    env: codexEnvironment(executable),
     stdio: ["pipe", "pipe", "pipe"]
   });
   let sessionId = options.forkSessionId && !options.sessionId ? void 0 : options.sessionId;
@@ -22563,23 +22608,115 @@ async function runCodex(executable, options) {
 }
 
 // src/codex-models.mjs
-import { spawn as spawn2 } from "node:child_process";
 import { readFile as readFile2 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
 import { join as join2 } from "node:path";
+
+// src/codex-app-server.mjs
+import { spawn as spawn2 } from "node:child_process";
 import { createInterface as createInterface2 } from "node:readline";
-var rpcTimeoutMs = 6e3;
+async function withAppServer(executable, { cwd, signal, onMessage }, use) {
+  signal?.throwIfAborted();
+  const args = [
+    "app-server",
+    "--disable",
+    "apps",
+    "--disable",
+    "plugins",
+    "--disable",
+    "hooks",
+    "-c",
+    "mcp_servers={}",
+    "-c",
+    'model_provider="openai"',
+    "-c",
+    'forced_login_method="chatgpt"'
+  ];
+  if (onMessage) args.push("--disable", "shell_tool", "--disable", "multi_agent", "--disable", "multi_agent_v2", "-c", 'web_search="disabled"');
+  const child = spawn2(executable, args, { cwd, env: codexEnvironment(executable), stdio: ["pipe", "pipe", "pipe"] });
+  const lines = createInterface2({ input: child.stdout, crlfDelay: Infinity });
+  const pending = /* @__PURE__ */ new Map();
+  const stopped = Promise.withResolvers();
+  let nextId = 0;
+  let stderr = "";
+  let closed = false;
+  const stop = (error2) => stopped.reject(error2);
+  const onAbort = () => stop(signal.reason);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    stderr = (stderr + chunk).slice(-1e3);
+  });
+  child.once("error", (error2) => stop(new Error(`Could not start Codex app-server (${error2.code ?? error2.message}).`)));
+  child.once("close", (code) => {
+    closed = true;
+    stop(new Error(`Codex app-server exited (${code ?? "signal"}). ${stderr.trim()}`.trim()));
+  });
+  child.stdin.on("error", stop);
+  function send(message) {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}
+`);
+  }
+  lines.on("line", (line) => {
+    try {
+      const message = JSON.parse(line);
+      if (message.method) {
+        const handled = onMessage?.(message);
+        if (message.id !== void 0 && !handled) {
+          send({ id: message.id, error: { code: -32601, message: "Unsupported server request" } });
+        }
+        return;
+      }
+      const entry = pending.get(message.id);
+      if (!entry) return;
+      if (message.error) entry.reject(new Error(`Codex app-server ${entry.method} failed: ${message.error.message}`));
+      else entry.resolve(message.result);
+    } catch (error2) {
+      stop(error2);
+    }
+  });
+  async function rpc(method, params) {
+    const id = ++nextId;
+    const reply = Promise.withResolvers();
+    const timer = setTimeout(() => reply.reject(new Error(`Timed out waiting for Codex app-server ${method}.`)), 2e4);
+    pending.set(id, { ...reply, method });
+    try {
+      send({ id, method, params });
+      return await reply.promise;
+    } finally {
+      pending.delete(id);
+      clearTimeout(timer);
+    }
+  }
+  async function start() {
+    await rpc("initialize", { clientInfo: { name: "codex-delegate", version: package_default.version }, capabilities: { experimentalApi: Boolean(onMessage) } });
+    send({ method: "initialized" });
+    return use(rpc);
+  }
+  try {
+    return await Promise.race([stopped.promise, start()]);
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    for (const entry of pending.values()) entry.reject(new Error("Codex app-server closed."));
+    lines.close();
+    child.stdin.destroy();
+    if (!closed) {
+      child.kill("SIGTERM");
+      const timer = setTimeout(() => child.kill("SIGKILL"), 1500);
+      timer.unref();
+      child.once("close", () => clearTimeout(timer));
+    }
+  }
+}
+async function readAccount(rpc) {
+  const { account } = await rpc("account/read", { refreshToken: false });
+  if (account !== null && typeof account?.type !== "string") throw new Error("Codex app-server account/read returned an invalid account.");
+  return account;
+}
+var loginMessage = 'Local Codex CLI is not logged in with ChatGPT. Run "codex login" first.';
+
+// src/codex-models.mjs
 var AccountReadError = class extends Error {
 };
-function rpcFailure(error2) {
-  return { error: { message: error2.message } };
-}
-function stripApiKeys(baseEnv = process.env) {
-  const env = { ...baseEnv };
-  delete env.OPENAI_API_KEY;
-  delete env.CODEX_API_KEY;
-  return env;
-}
 function normalizeModel(raw) {
   if (!raw || typeof raw !== "object") return null;
   const model = raw.model ?? raw.slug ?? raw.id;
@@ -22594,150 +22731,49 @@ function normalizeModel(raw) {
     supported_reasoning_efforts: efforts
   };
 }
-async function queryViaAppServer(executable, includeHidden) {
-  const child = spawn2(
-    executable,
-    [
-      "app-server",
-      "--stdio",
-      "--disable",
-      "apps",
-      "--disable",
-      "plugins",
-      "--disable",
-      "hooks",
-      "-c",
-      "mcp_servers={}"
-    ],
-    {
-      env: stripApiKeys(),
-      stdio: ["pipe", "pipe", "pipe"]
+async function readPages(rpc, includeHidden) {
+  const models = /* @__PURE__ */ new Map();
+  const seen = /* @__PURE__ */ new Set();
+  let cursor;
+  do {
+    const page = await rpc("model/list", { modelProvider: "openai", includeHidden, ...cursor ? { cursor } : {} });
+    const rows = page?.data ?? page?.models;
+    if (!Array.isArray(rows)) throw new Error("Codex app-server model/list returned an invalid model response.");
+    for (const row of rows) {
+      const entry = normalizeModel(row);
+      if (entry && (includeHidden || !row.hidden)) models.set(entry.model, entry);
     }
-  );
-  let stderrTail = "";
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk) => {
-    stderrTail = (stderrTail + chunk).slice(-1e3);
-  });
-  const pending = /* @__PURE__ */ new Map();
-  let nextId = 0;
-  let closed = false;
-  const rl = createInterface2({ input: child.stdout, crlfDelay: Infinity });
-  rl.on("line", (line) => {
-    let msg;
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw new Error("Codex app-server model/list repeated a pagination cursor.");
+    seen.add(cursor);
+  } while (cursor);
+  return [...models.values()];
+}
+async function queryViaAppServer(executable, includeHidden, options) {
+  return withAppServer(executable, options, async (rpc) => {
+    let account;
     try {
-      msg = JSON.parse(line);
-    } catch {
-      return;
+      account = await readAccount(rpc);
+    } catch (error2) {
+      throw new AccountReadError(error2.message);
     }
-    if (!msg || typeof msg !== "object" || msg.id === void 0) return;
-    const entry = pending.get(msg.id);
-    if (!entry) return;
-    pending.delete(msg.id);
-    clearTimeout(entry.timer);
-    entry.resolve(msg);
-  });
-  function rejectAll(error2) {
-    for (const entry of pending.values()) {
-      clearTimeout(entry.timer);
-      entry.reject(error2);
+    if (account?.type !== "chatgpt") {
+      return { authenticated: false, auth_type: account?.type ?? null, auth_error: loginMessage, models: [] };
     }
-    pending.clear();
-  }
-  child.once("error", (error2) => {
-    closed = true;
-    rejectAll(new Error(`Failed to start Codex app-server (${error2.code ?? error2.message}).`));
-  });
-  child.once("close", (code) => {
-    closed = true;
-    if (pending.size > 0) {
-      const suffix = stderrTail.trim() ? `: ${stderrTail.trim()}` : "";
-      rejectAll(new Error(`Codex app-server exited (${code ?? "unknown"})${suffix}`));
-    }
-  });
-  child.stdin.on("error", (error2) => {
-    closed = true;
-    rejectAll(new Error(`Could not send a request to Codex app-server (${error2.code ?? error2.message}).`));
-  });
-  function rpc(method, params) {
-    if (closed) {
-      return Promise.reject(new Error("Codex app-server is not running."));
-    }
-    const id = ++nextId;
-    return new Promise((resolve2, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`Timed out waiting for Codex app-server ${method}.`));
-      }, rpcTimeoutMs);
-      timer.unref();
-      pending.set(id, { resolve: resolve2, reject, timer });
-      try {
-        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}
-`);
-      } catch (error2) {
-        pending.delete(id);
-        clearTimeout(timer);
-        reject(error2);
-      }
-    });
-  }
-  try {
-    const initResp = await rpc("initialize", {
-      clientInfo: { name: "codex-delegate", version: "0.3.3" },
-      capabilities: {}
-    });
-    if (initResp?.error) {
-      throw new Error(initResp.error.message ?? "Codex app-server initialize failed.");
-    }
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} })}
-`);
-    const [accountResp, modelResp, limitsResp] = await Promise.all([
-      rpc("account/read", { refreshToken: false }).catch(rpcFailure),
-      rpc("model/list", { includeHidden: Boolean(includeHidden) }).catch(rpcFailure),
-      rpc("account/rateLimits/read", {}).catch(rpcFailure)
+    const [models, limits] = await Promise.all([
+      readPages(rpc, includeHidden),
+      options.rateLimits ? rpc("account/rateLimits/read", {}).then((value) => ({ value }), (error2) => ({ error: error2 })) : {}
     ]);
-    if (accountResp.error) {
-      throw new AccountReadError(`Codex app-server account/read failed: ${accountResp.error.message ?? "unknown error"}`);
-    }
-    const acct = accountResp?.result?.account;
-    if (acct !== null && typeof acct?.type !== "string") {
-      throw new AccountReadError("Codex app-server account/read returned an invalid account response.");
-    }
-    if (!acct || acct.type !== "chatgpt") {
-      return {
-        authenticated: false,
-        auth_type: acct?.type ?? null,
-        auth_error: 'Local Codex CLI is not logged in with ChatGPT. Run "codex login" first.',
-        models: []
-      };
-    }
-    if (modelResp.error) {
-      throw new Error(`Codex app-server model/list failed: ${modelResp.error.message ?? "unknown error"}`);
-    }
-    const rawModels = modelResp?.result?.data ?? modelResp?.result?.models;
-    if (!Array.isArray(rawModels)) {
-      throw new Error("Codex app-server model/list returned an invalid model response.");
-    }
-    const models = rawModels.map(normalizeModel).filter(Boolean);
-    const out = {
+    return {
       authenticated: true,
       auth_type: "chatgpt",
-      plan_type: acct.planType ?? null,
+      plan_type: account.planType ?? null,
       source: "app-server",
       models,
-      rate_limits: limitsResp?.result ?? null
+      rate_limits: limits.value ?? null,
+      ...limits.error ? { rate_limits_note: limits.error.message } : {}
     };
-    if (limitsResp?.error?.message) {
-      out.rate_limits_note = limitsResp.error.message;
-    }
-    return out;
-  } finally {
-    rl.close();
-    try {
-      child.kill("SIGTERM");
-    } catch {
-    }
-  }
+  });
 }
 async function readModelsCacheFallback(includeHidden, appServerError) {
   const codexHome = process.env.CODEX_HOME || join2(homedir2(), ".codex");
@@ -22755,11 +22791,11 @@ async function readModelsCacheFallback(includeHidden, appServerError) {
     rate_limits: null
   };
 }
-async function listCodexModels(executable, { includeHidden = false } = {}) {
+async function listCodexModels(executable, { includeHidden = false, allowCache = true, rateLimits = true, cwd, signal } = {}) {
   try {
-    return await queryViaAppServer(executable, includeHidden);
+    return await queryViaAppServer(executable, includeHidden, { rateLimits, cwd, signal });
   } catch (error2) {
-    if (error2 instanceof AccountReadError) throw error2;
+    if (!allowCache || signal?.aborted || error2 instanceof AccountReadError) throw error2;
     try {
       return await readModelsCacheFallback(includeHidden, error2.message);
     } catch {
@@ -23090,7 +23126,7 @@ async function resolveWorkspace(workspace) {
   }
   try {
     const resolved = await realpath2(workspace);
-    if (!(await stat(resolved)).isDirectory()) {
+    if (!(await stat2(resolved)).isDirectory()) {
       return { error: "The workspace must be a local directory." };
     }
     return { workspace: resolved };
@@ -23105,7 +23141,7 @@ async function recordAudit(entry) {
     await mkdir2(dataDir, { recursive: true });
     const logPath = join4(dataDir, "history.jsonl");
     try {
-      const info = await stat(logPath);
+      const info = await stat2(logPath);
       if (info.size >= maxAuditFileBytes) {
         await rename2(logPath, join4(dataDir, "history.jsonl.1"));
       }
@@ -23167,9 +23203,9 @@ async function executeCodex(toolName, options, slot) {
 }
 function createServer() {
   const server = new McpServer(
-    { name: "codex-delegate", version: "0.3.3" },
+    { name: "codex-delegate", version: package_default.version },
     {
-      instructions: "Bridge Antigravity with the ChatGPT-authenticated local Codex CLI. For /swarm teams using Codex builders or verifiers, use codex_swarm (foreground control: models/status/bind/configure/release) and codex_swarm_turn (background execution bound to a member session). For standalone read-only second opinions or Git reviews, use codex_consult and codex_review."
+      instructions: "Bridge Antigravity with the ChatGPT-authenticated local Codex CLI. In a gateway session use native swarm.add with a model from the Antigravity picker. For Google-account sessions, discover the local CLI with codex_models and use codex_swarm (models/status/bind/configure/release) and codex_swarm_turn (background execution bound to a member session). For standalone read-only second opinions or Git reviews, use codex_consult and codex_review."
     }
   );
   const workspaceSchema = string2().min(1).max(4096).describe("Absolute path to the workspace directory.");
@@ -23178,6 +23214,29 @@ function createServer() {
   const swarmIdSchema = string2().regex(/^[a-zA-Z0-9._-]{1,128}$/).optional().describe('Swarm identifier (use the coordinator conversation ID; defaults to "default").');
   const memberSchema = string2().regex(/^[a-z0-9][a-z0-9_-]{0,23}$/).describe("Swarm worker name (lowercase a-z, 0-9, -, _).");
   const sandboxSchema = _enum(["workspace-write", "read-only"]).describe('Codex sandbox mode: "workspace-write" for builders/authors in isolated worktrees, "read-only" for verifiers.');
+  async function modelDirectory(all) {
+    const executable = await findCodex();
+    const catalog = await listCodexModels(executable, { includeHidden: Boolean(all) });
+    if (catalog.authenticated === false) return toolError(catalog.auth_error);
+    const cli = fileURLToPath(new URL("../dist/agy-codex.mjs", import.meta.url));
+    const launchers = { cli: { command: process.execPath, args: [cli] } };
+    if (process.platform === "darwin") {
+      launchers.desktop = fileURLToPath(new URL("../Antigravity-Codex.command", import.meta.url));
+    }
+    return result({ ...catalog, executable, launchers });
+  }
+  server.registerTool("codex_models", {
+    title: "List locally authenticated Codex models",
+    description: "Report the local Codex CLI, ChatGPT login status, model IDs, catalog source and this installation\u2019s gateway launchers.",
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+    inputSchema: object({ all: boolean2().optional().describe("Include hidden models.") })
+  }, async ({ all }) => {
+    try {
+      return await modelDirectory(all);
+    } catch (error2) {
+      return toolError(error2.message);
+    }
+  });
   server.registerTool("codex_swarm", {
     title: "Manage Codex Swarm Roster & Models",
     description: 'Foreground control plane for ChatGPT-authenticated Codex CLI workers in an Antigravity Swarm. Actions: "models" (list available ChatGPT Codex models, efforts, and rate limits), "status" (show member bindings, running state, session IDs, and cumulative token usage), "bind" (register a builder or verifier worker with a model, effort, sandbox, or fork_from), "configure" (hot-swap model, effort, or sandbox while keeping the member session_id), and "release" (cancel any active turn and retire a member).',
@@ -23200,12 +23259,7 @@ function createServer() {
   }, async ({ action, swarm_id, all, member, sandbox, model, reasoning_effort, workspace, fork_from }) => {
     try {
       if (action === "models") {
-        const executable = await findCodex();
-        const catalog = await listCodexModels(executable, { includeHidden: Boolean(all) });
-        if (catalog.authenticated === false) {
-          return toolError(catalog.auth_error ?? "Local Codex CLI is not authenticated with ChatGPT.");
-        }
-        return result(catalog);
+        return await modelDirectory(all);
       }
       const id = normalizeSwarmId(swarm_id);
       if (action === "status") {
